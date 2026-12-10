@@ -1,4 +1,4 @@
-# ⚡ Vula (v1.0.0)
+# ⚡ Vula (v1.1.0)
 
 > **"Vula"** *(verb, Zulu & Xhosa)*: **To open, to start, to unlock.**
 
