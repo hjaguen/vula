@@ -55,10 +55,32 @@ Example Output 3 (Move File):
 
 Allowed Enum Values:
 - "type": "launch_app", "manage_files", "control_system", "process_control", "search"
-- "setting": "brightness", "volume", "theme", "night_light", "screenshot", "lock", "tiling", "gaps", "font", "font_size", "convert_media", "webapp"
+- "setting": "brightness", "volume", "theme", "theme_create", "night_light", "screenshot", "lock", "tiling", "gaps", "font", "font_size", "convert_media", "webapp"
+- Note: Use "theme" to apply an existing theme (e.g. tokyonight, nord), and "theme_create" with an aesthetic description when the user asks to create/generate a new theme.
 - "operation": "move", "copy", "mkdir", "terminate", "find"
 
 CRITICAL: Return ONLY valid unadorned JSON. No markdown backticks, no explanatory chat, no disclaimers.`
+
+// IsActionCandidate returns true when natural-language text likely requests an OS or theme action
+func IsActionCandidate(text string) bool {
+	lower := strings.ToLower(strings.TrimSpace(text))
+	if lower == "" {
+		return false
+	}
+	prefixes := []string{"vula do", "haz ", "hazme ", "crea ", "crear ", "genera ", "generar ", "cambia ", "cambiar ", "sube ", "baja ", "ajusta ", "abre ", "cierra ", "pon "}
+	for _, p := range prefixes {
+		if strings.HasPrefix(lower, p) {
+			return true
+		}
+	}
+	keywords := []string{"brillo", "volumen", "tema", "theme", "bloquea", "mueve ", "captura", "screenshot", "webapp", "fuente"}
+	for _, k := range keywords {
+		if strings.Contains(lower, k) {
+			return true
+		}
+	}
+	return false
+}
 
 // ParseIntent translates a natural language instruction into a validated ActionPlan
 func ParseIntent(ctx context.Context, client *ai.Client, userPrompt string) (*ActionPlan, error) {
@@ -102,6 +124,17 @@ func sanitizeActionPlan(plan *ActionPlan, originalPrompt string) {
 	for i := range plan.Actions {
 		act := &plan.Actions[i]
 
+		// Normalize invented action types (e.g. "manage_tech_theme") when setting is a system setting
+		lowerType := strings.ToLower(string(act.Type))
+		if strings.Contains(lowerType, "theme") || act.Setting == "theme" || act.Setting == "theme_create" {
+			act.Type = ActionTypeControlSystem
+		} else if act.Type != ActionTypeLaunchApp && act.Type != ActionTypeManageFiles &&
+			act.Type != ActionTypeControlSystem && act.Type != ActionTypeProcessControl && act.Type != ActionTypeSearch {
+			if act.Setting != "" {
+				act.Type = ActionTypeControlSystem
+			}
+		}
+
 		// Sanitize setting field if model echoed enum strings like "volume|brightness|..."
 		if strings.Contains(act.Setting, "|") || act.Setting == "" {
 			if strings.Contains(lowerPrompt, "fuente") || strings.Contains(lowerPrompt, "font") {
@@ -118,8 +151,15 @@ func sanitizeActionPlan(plan *ActionPlan, originalPrompt string) {
 				act.Setting = "brightness"
 			} else if strings.Contains(lowerPrompt, "volumen") || strings.Contains(lowerPrompt, "audio") || strings.Contains(lowerPrompt, "sonido") {
 				act.Setting = "volume"
-			} else if strings.Contains(lowerPrompt, "tema") || strings.Contains(lowerPrompt, "modo") {
-				act.Setting = "theme"
+			} else if strings.Contains(lowerPrompt, "tema") || strings.Contains(lowerPrompt, "theme") || strings.Contains(lowerPrompt, "modo") {
+				if strings.Contains(lowerPrompt, "crea") || strings.Contains(lowerPrompt, "nuevo") || strings.Contains(lowerPrompt, "genera") {
+					act.Setting = "theme_create"
+					if act.Value == "" {
+						act.Value = originalPrompt
+					}
+				} else {
+					act.Setting = "theme"
+				}
 			} else if strings.Contains(lowerPrompt, "luz") || strings.Contains(lowerPrompt, "noche") {
 				act.Setting = "night_light"
 			} else if strings.Contains(lowerPrompt, "captura") || strings.Contains(lowerPrompt, "screenshot") {

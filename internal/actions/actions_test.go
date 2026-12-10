@@ -149,3 +149,32 @@ func TestRepairJSON(t *testing.T) {
 		t.Error("failed repairing JSON")
 	}
 }
+
+func TestThemeCreateActionAndCandidate(t *testing.T) {
+	if !IsActionCandidate("crea un nuevo tema cyberpunk azul") {
+		t.Error("expected theme creation request to be detected as action candidate")
+	}
+	if IsActionCandidate("qué hora es") {
+		t.Error("did not expect general question to be detected as action candidate")
+	}
+
+	plan := &ActionPlan{
+		Actions: []ActionPayload{
+			{
+				Type:    ActionType("manage_tech_theme"),
+				Setting: "theme|theme_create",
+				Value:   "cyberpunk azul",
+			},
+		},
+	}
+	sanitizeActionPlan(plan, "crea un nuevo tema cyberpunk azul")
+	if plan.Actions[0].Type != ActionTypeControlSystem {
+		t.Errorf("expected type 'control_system', got '%s'", plan.Actions[0].Type)
+	}
+	if plan.Actions[0].Setting != "theme_create" {
+		t.Errorf("expected setting 'theme_create', got '%s'", plan.Actions[0].Setting)
+	}
+	if AssessRisk(plan.Actions[0]) != RiskLevelSafe {
+		t.Errorf("expected RiskLevelSafe for theme_create")
+	}
+}

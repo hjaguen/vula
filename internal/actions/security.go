@@ -19,7 +19,7 @@ func AssessRisk(action ActionPayload) RiskLevel {
 
 	case ActionTypeControlSystem:
 		switch strings.ToLower(action.Setting) {
-		case "volume", "brightness", "theme", "night_light", "screenshot", "lock":
+		case "volume", "brightness", "theme", "theme_create", "night_light", "screenshot", "lock":
 			return RiskLevelSafe
 		case "shutdown", "reboot", "poweroff":
 			return RiskLevelHigh

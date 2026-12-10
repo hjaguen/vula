@@ -61,6 +61,7 @@ type Model struct {
 	filtered     []ActionItem
 	selectedIdx  int
 	aiResponse   strings.Builder
+	aiHistory    []ai.Message
 	doctorOutput string
 	configOutput string
 	loading      bool
@@ -79,6 +80,11 @@ type keysDoneMsg struct{ err error }
 type voiceDoneMsg struct {
 	text string
 	err  error
+}
+type aiVoiceDoneMsg struct {
+	userText string
+	history  []ai.Message
+	err      error
 }
 
 func InitialModel(cfg *config.Config) Model {
@@ -108,17 +114,15 @@ func InitialModel(cfg *config.Config) Model {
 		{Title: "Keybindings Map & Shortcuts", Icon: "⌨️", Category: "Configuración", Description: "Ver y editar atajos de teclado del escritorio", Command: "keys_map"},
 		{Title: "Tactile Grid Matrix (Super+T)", Icon: "🔲", Category: "Tiling", Description: "Malla interactiva de letras para mover y redimensionar", Command: "tactile_grid"},
 		{Title: "Toggle Auto-Tiling (Super+Alt+T)", Icon: "📐", Category: "Tiling", Description: "Alternar distribución automática de ventanas", Command: "tiling_toggle"},
-		{Title: "Voice AI Assistant", Icon: "⚡", Category: "Asistente IA", Description: "Conversar con el asistente de voz Vula", Command: "voice_assistant"},
-		{Title: "Voice Listen AI", Icon: "🎧", Category: "Asistente IA", Description: "Escuchar instrucción por voz y responder", Command: "voice_listen"},
+		{Title: "Voice Chat (Conversacional)", Icon: "💬", Category: "Voz & IA", Description: "Diálogo continuo multi-turno por voz (vula voice chat)", Command: "voice_chat"},
+		{Title: "Voice Dictation", Icon: "🎙", Category: "Voz & IA", Description: "Dictar por voz y copiar al portapapeles", Command: "voice_dictate"},
+		{Title: "Test Voice TTS", Icon: "🔊", Category: "Voz & IA", Description: "Probar síntesis de voz neural Piper TTS", Command: "voice_speak"},
 		{Title: "App Store TUI", Icon: "📦", Category: "Tienda", Description: "Instalar y gestionar aplicaciones y herramientas dev", Command: "apps_store"},
 		{Title: "Developer Font Picker", Icon: "🔤", Category: "Sistema", Description: "Seleccionar fuente de programación Nerd Font", Command: "font_picker"},
 		{Title: "WebApps Manager", Icon: "🌐", Category: "Apps", Description: "Crear y gestionar aplicaciones web de escritorio", Command: "webapp_mgr"},
 		{Title: "Vula Doctor Diagnostics", Icon: "🩺", Category: "Sistema", Description: "Diagnóstico de salud de sonido, IA y escritorio", Command: "doctor"},
 		{Title: "Switch Theme (19 Palettes)", Icon: "🎨", Category: "Apariencia", Description: "Cambiar entre temas visuales (Oscuro/Claro/etc.)", Command: "theme"},
 		{Title: "Open Terminal", Icon: "💻", Category: "Herramientas", Description: "Abrir emulador de terminal moderno", Command: "terminal"},
-		{Title: "Ask Vula AI", Icon: "🤖", Category: "IA", Description: "Chatear directamente con el motor Vula AI", IsAI: true},
-		{Title: "Voice Dictation", Icon: "🎙", Category: "Voz & IA", Description: "Dictar por voz e insertar texto en ventana activa", Command: "voice_dictate"},
-		{Title: "Synthesize Voice", Icon: "🔊", Category: "Voz & IA", Description: "Probar síntesis de voz neural Piper TTS", Command: "voice_speak"},
 		{Title: "Vula Settings", Icon: "⚙", Category: "Sistema", Description: "Ver y modificar configuración de Vula", Command: "config"},
 		{Title: "Lock Screen", Icon: "🔒", Category: "Sistema", Description: "Bloquear sesión de pantalla", Command: "lock"},
 	}
@@ -169,6 +173,19 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "ctrl+c":
 			m.quitting = true
 			return m, tea.Quit
+
+		case "ctrl+l":
+			if m.mode == ModeAI {
+				m.aiHistory = nil
+				m.aiResponse.Reset()
+				m.statusMsg = "Chat limpiado"
+				return m, nil
+			}
+
+		case "ctrl+r":
+			if m.mode == ModeAI && !m.loading {
+				return m.startAIVoiceTurn()
+			}
 
 		case "esc":
 			if m.mode != ModeCommands {
@@ -240,10 +257,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.statusMsg = "Recording 4s..."
 				return m, func() tea.Msg {
 					tempFile := filepath.Join(os.TempDir(), fmt.Sprintf("vula_rec_%d.wav", time.Now().UnixNano()))
-					ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+					ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 					defer cancel()
 
-					if err := m.voiceEngine.RecordAudio(ctx, tempFile, 4); err != nil {
+					if err := m.voiceEngine.RecordAudio(ctx, tempFile, 4*time.Second); err != nil {
 						return voiceDoneMsg{err: err}
 					}
 					text, err := m.voiceEngine.Transcribe(ctx, tempFile)
@@ -278,19 +295,47 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 
 			if strings.HasPrefix(val, "?") || m.mode == ModeAI {
-				query := strings.TrimPrefix(val, "?")
+				forceCloud := strings.HasPrefix(val, "??")
+				query := strings.TrimPrefix(val, "??")
+				query = strings.TrimPrefix(query, "?")
 				query = strings.TrimSpace(query)
 				if query == "" {
+					if m.mode == ModeAI && !m.loading {
+						return m.startAIVoiceTurn()
+					}
 					return m, nil
 				}
 				m.loading = true
 				m.mode = ModeAI
-				m.aiResponse.Reset()
-				m.statusMsg = "Thinking..."
+				m.input.SetValue("")
+				m.aiHistory = append(m.aiHistory, ai.Message{Role: "user", Content: query})
+				if len(m.aiHistory) > 12 {
+					m.aiHistory = m.aiHistory[len(m.aiHistory)-12:]
+				}
+				historyCopy := make([]ai.Message, len(m.aiHistory))
+				copy(historyCopy, m.aiHistory)
+				if forceCloud {
+					m.statusMsg = "Thinking (Cloud)..."
+				} else {
+					m.statusMsg = "Thinking..."
+				}
 
 				return m, func() tea.Msg {
 					ctx := context.Background()
-					resp, err := m.aiClient.Ask(ctx, query, nil)
+					client := m.aiClient
+					if forceCloud && m.cfg != nil {
+						cloudCfg := *m.cfg
+						cloudCfg.AI.Mode = "cloud"
+						client = ai.NewClient(&cloudCfg)
+					}
+					if actions.IsActionCandidate(query) {
+						if plan, planErr := actions.ParseIntent(ctx, client, query); planErr == nil && plan != nil && len(plan.Actions) > 0 {
+							if execErr := actions.ExecutePlan(ctx, plan, m.cfg); execErr == nil {
+								return aiChunkMsg(fmt.Sprintf("✓ Acción ejecutada: %s", plan.Summary))
+							}
+						}
+					}
+					resp, err := client.Chat(ctx, historyCopy, nil)
 					if err == nil {
 						return aiChunkMsg(resp)
 					}
@@ -312,14 +357,59 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case aiChunkMsg:
 		m.loading = false
-		m.aiResponse.Reset()
-		m.aiResponse.WriteString(string(msg))
-		m.statusMsg = "Done"
+		reply := strings.TrimSpace(string(msg))
+		if m.mode == ModeAI && len(m.aiHistory) > 0 && m.aiHistory[len(m.aiHistory)-1].Role == "user" {
+			m.aiHistory = append(m.aiHistory, ai.Message{Role: "assistant", Content: reply})
+			if len(m.aiHistory) > 12 {
+				m.aiHistory = m.aiHistory[len(m.aiHistory)-12:]
+			}
+			m.aiResponse.Reset()
+			start := 0
+			if len(m.aiHistory) > 4 {
+				start = len(m.aiHistory) - 4
+			}
+			for _, turn := range m.aiHistory[start:] {
+				if turn.Role == "user" {
+					m.aiResponse.WriteString(fmt.Sprintf("Tú: %s\n", turn.Content))
+				} else {
+					m.aiResponse.WriteString(fmt.Sprintf("AI: %s\n\n", turn.Content))
+				}
+			}
+		} else {
+			m.aiResponse.Reset()
+			m.aiResponse.WriteString(reply)
+		}
+		m.statusMsg = "Done (Ctrl+L limpia)"
 
 	case aiDoneMsg:
 		m.loading = false
 		if msg.err != nil {
 			m.aiResponse.WriteString(fmt.Sprintf("\n[Error: %v]", msg.err))
+		}
+
+	case aiVoiceDoneMsg:
+		m.loading = false
+		if msg.err != nil {
+			m.statusMsg = "Modo voz en espera (Enter vacío para hablar)"
+		} else if voice.IsExitPhrase(msg.userText) {
+			m.statusMsg = "Conversación por voz finalizada"
+		} else {
+			m.aiHistory = msg.history
+			m.aiResponse.Reset()
+			start := 0
+			if len(m.aiHistory) > 4 {
+				start = len(m.aiHistory) - 4
+			}
+			for _, turn := range m.aiHistory[start:] {
+				if turn.Role == "user" {
+					m.aiResponse.WriteString(fmt.Sprintf("🎙 Tú: %s\n", turn.Content))
+				} else {
+					m.aiResponse.WriteString(fmt.Sprintf("⚡ AI: %s\n\n", turn.Content))
+				}
+			}
+			if m.mode == ModeAI {
+				return m.startAIVoiceTurn()
+			}
 		}
 		m.statusMsg = "Done"
 
@@ -341,9 +431,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.loading = false
 		if msg.err != nil {
 			m.statusMsg = fmt.Sprintf("Error: %v", msg.err)
+		} else if strings.TrimSpace(msg.text) == "" {
+			m.statusMsg = "No se detectó voz (silencio)"
 		} else {
-			m.statusMsg = fmt.Sprintf("Typed: %s", msg.text)
-			_ = voice.TypeIntoActiveWindow(msg.text)
+			if err := voice.TypeIntoActiveWindow(msg.text); err != nil {
+				m.statusMsg = fmt.Sprintf("Transcripción: %s (Error al insertar: %v)", msg.text, err)
+			} else {
+				m.statusMsg = fmt.Sprintf("Dictado (copiado): %s", msg.text)
+			}
 		}
 	}
 
@@ -371,6 +466,19 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 
 	return m, tea.Batch(cmds...)
+}
+
+func (m *Model) startAIVoiceTurn() (Model, tea.Cmd) {
+	m.loading = true
+	m.statusMsg = "Escuchando por voz (5s)..."
+	historyCopy := make([]ai.Message, len(m.aiHistory))
+	copy(historyCopy, m.aiHistory)
+
+	return *m, func() tea.Msg {
+		assistant := voice.NewAssistant(m.cfg)
+		q, _, updated, err := assistant.ListenAndRespondWithHistory(context.Background(), 5, historyCopy)
+		return aiVoiceDoneMsg{userText: q, history: updated, err: err}
+	}
 }
 
 func (m *Model) handleActionSelection(action ActionItem) (Model, tea.Cmd) {
@@ -471,18 +579,13 @@ func (m *Model) handleActionSelection(action ActionItem) (Model, tea.Cmd) {
 			return keysDoneMsg{err: err}
 		})
 
-	case "voice_listen":
-		m.mode = ModeAI
-		m.loading = true
-		m.statusMsg = "Escuchando tu voz..."
-		return *m, func() tea.Msg {
-			assistant := voice.NewAssistant(m.cfg)
-			q, ans, err := assistant.ListenAndRespond(context.Background(), 4)
-			if err != nil {
-				return aiDoneMsg{err: err}
-			}
-			return aiChunkMsg(fmt.Sprintf("🎙 Tú: %s\n\n⚡ Vula AI: %s", q, ans))
-		}
+	case "voice_chat":
+		home := os.Getenv("HOME")
+		vulaBin := filepath.Join(home, ".local", "bin", "vula")
+		c := exec.Command(vulaBin, "voice", "chat")
+		return *m, tea.ExecProcess(c, func(err error) tea.Msg {
+			return keysDoneMsg{err: err}
+		})
 
 	case "doctor":
 		m.mode = ModeDoctor
@@ -509,19 +612,6 @@ func (m *Model) handleActionSelection(action ActionItem) (Model, tea.Cmd) {
 		go launchTerminal()
 		m.quitting = true
 		return *m, tea.Quit
-
-	case "voice_assistant":
-		m.mode = ModeAI
-		m.loading = true
-		m.statusMsg = "Escuchando..."
-		return *m, func() tea.Msg {
-			assistant := voice.NewAssistant(m.cfg)
-			q, ans, err := assistant.ListenAndRespond(context.Background(), 4)
-			if err != nil {
-				return aiDoneMsg{err: err}
-			}
-			return aiChunkMsg(fmt.Sprintf("🎙 Tú: %s\n\n⚡ AI: %s", q, ans))
-		}
 
 	case "voice_dictate":
 		m.mode = ModeVoice
@@ -729,7 +819,7 @@ func (m Model) View() string {
 			b.WriteString(rendered)
 			b.WriteString("\n")
 		} else if !m.loading {
-			b.WriteString(lipgloss.NewStyle().Foreground(ui.MutedColor).Italic(true).Render("  Escribe tu consulta y presiona Enter\n\n"))
+			b.WriteString(lipgloss.NewStyle().Foreground(ui.MutedColor).Italic(true).Render("  Escribe + Enter | Enter vacío: hablar por voz\n  ?? nube | Ctrl+L: limpiar hilo\n\n"))
 
 			// Herdr Fleet Status Mini-Card
 			agentMgr := agents.NewManager(m.cfg)

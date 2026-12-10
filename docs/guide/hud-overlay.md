@@ -42,9 +42,15 @@ El HUD cuenta con tres modos principales navegables con la tecla **`Tab`**:
   <img src="/vula_hud_action.png" alt="Modo Acción OS Vula HUD" style="border-radius: 10px; box-shadow: 0 4px 16px rgba(0,0,0,0.3); margin: 1.5rem 0;" />
 </p>
 
-### 3. Modo Chat con IA Assist (`🤖 IA CHAT`)
-- **Descripción:** Consulta a la IA nativa de Vula directamente desde el panel flotante con contexto del sistema.
-- **Uso:** Escribe tu consulta en lenguaje natural y presiona `Enter`.
+### 3. Modo Chat Conversacional con IA (`🤖 IA CHAT`)
+- **Descripción:** Chat multi-turno con memoria de conversación (preservando `SystemPrompt` y contexto del escritorio), soporte de IA en la nube bajo demanda, voz continua integrada y ejecución directa de acciones seguras del OS (como crear o cambiar temas).
+- **Uso por texto:**
+  - Escribe tu consulta y presiona `Enter` (o usa `? <consulta>` desde `>_ COMANDOS`).
+  - Usa **`?? <consulta>`** para forzar el proveedor **Cloud AI** (Groq/Gemini) solo en esa consulta sin cambiar tu configuración `hybrid`.
+  - Si pides una acción segura (por ejemplo, *"crea un nuevo tema cyberpunk azul"* o *"ajusta el brillo al 50%"*), Vula la ejecuta directamente vía `actions.ParseIntent` + `theme_create`.
+- **Uso por voz continua dentro de `🤖 IA CHAT`:**
+  - Presiona **`Enter` con el campo vacío** (o **`Ctrl + R`**) una sola vez para iniciar el modo voz continuo; tras cada respuesta volverá a escuchar automáticamente el siguiente turno hasta que digas una frase de salida (*"salir"*, *"chao"*, *"eso es todo"*), haya silencio o salgas del modo con `Esc`.
+- **Limpiar hilo:** Presiona **`Ctrl + L`** para reiniciar el historial de la conversación.
 
 <p align="center">
   <img src="/vula_hud_ai.png" alt="Modo Chat IA Vula HUD" style="border-radius: 10px; box-shadow: 0 4px 16px rgba(0,0,0,0.3); margin: 1.5rem 0;" />
@@ -65,7 +71,9 @@ El HUD cuenta con tres modos principales navegables con la tecla **`Tab`**:
 | Tecla | Acción |
 | :--- | :--- |
 | `Super + Space` | Abrir / Alternar HUD |
-| `Tab` | Cambiar entre modos (`Lanzador` → `Temas` → `Chat IA`) |
+| `Tab` | Cambiar entre modos (`>_ COMANDOS` → `⚡ ACCIÓN OS` → `🤖 IA CHAT` → `🎙 VOZ` → `🎨 TEMA`) |
 | `↑` / `↓` | Navegar elementos de la lista |
-| `Enter` | Ejecutar acción seleccionada / Enviar mensaje |
-| `Esc` | Cerrar HUD |
+| `Enter` | Ejecutar acción / Enviar mensaje (o iniciar voz continua si `🤖 IA CHAT` está vacío) |
+| `Ctrl + R` | Grabar turno de voz en `🤖 IA CHAT` |
+| `Ctrl + L` | Limpiar historial de conversación en `🤖 IA CHAT` |
+| `Esc` | Volver a comandos o cerrar HUD |

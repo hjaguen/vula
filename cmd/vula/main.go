@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/charmbracelet/log"
@@ -99,14 +101,19 @@ var aiCmd = &cobra.Command{
 	Short: "Interact with the local AI intelligence engine",
 }
 
+var aiCloudFlag bool
+
 var aiAskCmd = &cobra.Command{
 	Use:   "ask [prompt]",
 	Short: "Ask a question to the AI assistant with active desktop context",
 	Args:  cobra.MinimumNArgs(1),
 	Run: func(cmd *cobra.Command, args []string) {
 		cfg, _ := config.LoadConfig()
+		if aiCloudFlag {
+			cfg.AI.Mode = "cloud"
+		}
 		client := ai.NewClient(cfg)
-		prompt := args[0]
+		prompt := strings.Join(args, " ")
 
 		fmt.Printf("\n%s\n\n", ui.InfoStyle.Render("⚡ Consulting Vula AI..."))
 		_, err := client.Ask(context.Background(), prompt, func(chunk string) {
@@ -125,8 +132,11 @@ var aiCmdSuggest = &cobra.Command{
 	Args:  cobra.MinimumNArgs(1),
 	Run: func(cmd *cobra.Command, args []string) {
 		cfg, _ := config.LoadConfig()
+		if aiCloudFlag {
+			cfg.AI.Mode = "cloud"
+		}
 		client := ai.NewClient(cfg)
-		task := args[0]
+		task := strings.Join(args, " ")
 
 		suggested, err := client.SuggestCommand(context.Background(), task)
 		if err != nil {
@@ -161,6 +171,25 @@ var voiceCmd = &cobra.Command{
 	Short: "Voice subsystem commands (dictation, speech synthesis, wake word)",
 }
 
+func sendTransientNotification(replaceID, icon, title, body string, expireMs int) string {
+	args := []string{
+		"-a", "Vula Dictado",
+		"-i", icon,
+		"-e",
+		"-t", strconv.Itoa(expireMs),
+		"-p",
+	}
+	if replaceID != "" {
+		args = append(args, "-r", replaceID)
+	}
+	args = append(args, title, body)
+	out, err := exec.Command("notify-send", args...).Output()
+	if err != nil {
+		return replaceID
+	}
+	return strings.TrimSpace(string(out))
+}
+
 var voiceRecordCmd = &cobra.Command{
 	Use:   "record",
 	Short: "Record speech and type transcription into active window",
@@ -168,25 +197,39 @@ var voiceRecordCmd = &cobra.Command{
 		cfg, _ := config.LoadConfig()
 		engine := voice.NewEngine(cfg)
 
-		tempFile := "/tmp/vula_voice_record.wav"
+		tempFile := filepath.Join(os.TempDir(), "vula_last_dictate.wav")
+
+		notifID := sendTransientNotification("", "audio-input-microphone", "🎙 Escuchando...", "Habla ahora (4 segundos)", 4500)
 		fmt.Println(ui.InfoStyle.Render("🎙 Recording audio (speak now)..."))
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 		defer cancel()
 
-		if err := engine.RecordAudio(ctx, tempFile, 4); err != nil {
+		if err := engine.RecordAudio(ctx, tempFile, 4*time.Second); err != nil {
+			sendTransientNotification(notifID, "dialog-error", "Error al grabar", err.Error(), 3500)
 			log.Error("Recording failed", "error", err)
 			os.Exit(1)
 		}
 
+		notifID = sendTransientNotification(notifID, "audio-input-microphone", "⏳ Transcribiendo...", "Procesando audio con Whisper", 10000)
 		fmt.Println(ui.InfoStyle.Render("Transcribing with Whisper..."))
-		text, err := engine.Transcribe(context.Background(), tempFile)
+		text, err := engine.Transcribe(ctx, tempFile)
 		if err != nil {
+			sendTransientNotification(notifID, "dialog-error", "Error al transcribir", err.Error(), 3500)
 			log.Error("Transcription failed", "error", err)
 			os.Exit(1)
 		}
 
+		if strings.TrimSpace(text) == "" {
+			sendTransientNotification(notifID, "audio-input-microphone", "Sin voz detectada", "No se detectó audio claro para transcribir", 2500)
+			fmt.Println(ui.WarnStyle.Render("⚠️ No se detectó voz (silencio)."))
+			return
+		}
+
 		fmt.Printf("\n%s %s\n", ui.SuccessStyle.Render("Result:"), text)
-		_ = voice.TypeIntoActiveWindow(text)
+		if err := voice.TypeIntoActiveWindow(text); err != nil {
+			log.Warn("Could not type directly into active window", "error", err)
+		}
+		sendTransientNotification(notifID, "emblem-default", "✓ Dictado listo (copiado)", text, 3000)
 	},
 }
 
@@ -233,6 +276,45 @@ var voiceTestCmd = &cobra.Command{
 	},
 }
 
+var listenChatFlag bool
+
+var voiceChatCmd = &cobra.Command{
+	Use:   "chat [seconds-per-turn]",
+	Short: "Start continuous multi-turn voice conversation with Vula AI",
+	Run: func(cmd *cobra.Command, args []string) {
+		cfg, _ := config.LoadConfig()
+		assistant := voice.NewAssistant(cfg)
+		duration := 5
+		if len(args) > 0 {
+			if d, err := strconv.Atoi(args[0]); err == nil && d > 0 {
+				duration = d
+			}
+		}
+		fmt.Printf("%s Modo conversacional por voz activo (%ds/turno). Di 'salir', 'chao' o presiona Ctrl+C para terminar.\n", ui.InfoStyle.Render("💬"), duration)
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+
+		err := assistant.StartConversation(ctx, duration, func(role, text string) {
+			switch role {
+			case "listening":
+				fmt.Printf("\n%s %s\n", ui.InfoStyle.Render("🎙"), text)
+			case "user":
+				fmt.Printf("%s %s\n", ui.SubtitleStyle.Render("Tú:"), text)
+			case "assistant":
+				fmt.Printf("%s %s\n", ui.SuccessStyle.Render("⚡ Vula:"), text)
+			case "end":
+				fmt.Printf("\n%s %s\n\n", ui.SuccessStyle.Render("✓"), text)
+			default:
+				fmt.Printf("\n%s %s\n", ui.WarnStyle.Render("ℹ"), text)
+			}
+		})
+		if err != nil {
+			log.Error("Conversación finalizada con error", "error", err)
+			os.Exit(1)
+		}
+	},
+}
+
 var listenCmd = &cobra.Command{
 	Use:   "listen [seconds]",
 	Short: "Start active listening AI assistant (Whisper STT -> Ollama -> Piper TTS)",
@@ -244,6 +326,10 @@ var listenCmd = &cobra.Command{
 			if d, err := strconv.Atoi(args[0]); err == nil && d > 0 {
 				duration = d
 			}
+		}
+		if listenChatFlag {
+			voiceChatCmd.Run(cmd, args)
+			return
 		}
 		fmt.Printf("%s Vula AI Escuchando durante %d segundos... (¡Habla ahora al micrófono!)\n", ui.InfoStyle.Render("⚡"), duration)
 		q, ans, err := assistant.ListenAndRespond(context.Background(), duration)
@@ -1406,6 +1492,9 @@ func init() {
 	aiConfigCmd.Flags().StringVar(&cfgCloudModel, "cloud-model", "", "Default cloud model (e.g. gemini-2.0-flash)")
 	aiConfigCmd.Flags().IntVar(&cfgThreshold, "threshold", 0, "Heavy token threshold for cloud offloading (e.g. 1200)")
 
+	aiAskCmd.Flags().BoolVarP(&aiCloudFlag, "cloud", "c", false, "Force Cloud AI provider (e.g. Groq/Gemini) for this query")
+	aiCmdSuggest.Flags().BoolVarP(&aiCloudFlag, "cloud", "c", false, "Force Cloud AI provider (e.g. Groq/Gemini) for this query")
+
 	aiCmd.AddCommand(aiAskCmd)
 	aiCmd.AddCommand(aiCmdSuggest)
 	aiCmd.AddCommand(aiModelsCmd)
@@ -1417,10 +1506,13 @@ func init() {
 
 	actionsCmd.AddCommand(actionsHistoryCmd)
 
+	listenCmd.Flags().BoolVarP(&listenChatFlag, "chat", "c", false, "Keep multi-turn conversational voice dialogue open")
+
 	voiceCmd.AddCommand(voiceRecordCmd)
 	voiceCmd.AddCommand(voiceSpeakCmd)
 	voiceCmd.AddCommand(voiceTestCmd)
 	voiceCmd.AddCommand(voiceDaemonCmd)
+	voiceCmd.AddCommand(voiceChatCmd)
 
 	desktopCmd.AddCommand(desktopSetupCmd)
 	desktopCmd.AddCommand(desktopTilingCmd)

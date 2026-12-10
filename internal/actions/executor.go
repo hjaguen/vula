@@ -178,6 +178,10 @@ func controlSystemSetting(ctx context.Context, setting, value string, cfg *confi
 		tm := theme.NewManager(cfg)
 		return tm.ApplyTheme(value)
 
+	case "theme_create":
+		_, err := theme.GenerateAITheme(ctx, cfg, value)
+		return err
+
 	case "volume":
 		val := strings.TrimSuffix(value, "%")
 		if _, err := exec.LookPath("wpctl"); err == nil {

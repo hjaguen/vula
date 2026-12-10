@@ -18,6 +18,7 @@ import (
 
 type AIProvider interface {
 	Ask(ctx context.Context, prompt string, systemPrompt string, streamHandler func(chunk string)) (string, error)
+	AskMessages(ctx context.Context, messages []Message, systemPrompt string, streamHandler func(chunk string)) (string, error)
 	Name() string
 	IsAvailable(ctx context.Context) bool
 }
@@ -63,6 +64,10 @@ func (p *OllamaProvider) IsAvailable(ctx context.Context) bool {
 }
 
 func (p *OllamaProvider) Ask(ctx context.Context, prompt string, systemPrompt string, streamHandler func(chunk string)) (string, error) {
+	return p.AskMessages(ctx, []Message{{Role: "user", Content: prompt}}, systemPrompt, streamHandler)
+}
+
+func (p *OllamaProvider) AskMessages(ctx context.Context, messages []Message, systemPrompt string, streamHandler func(chunk string)) (string, error) {
 	host := p.cfg.AI.OllamaHost
 	if host == "" {
 		host = "http://localhost:11434"
@@ -108,14 +113,17 @@ func (p *OllamaProvider) Ask(ctx context.Context, prompt string, systemPrompt st
 		}
 	}
 
+	allMessages := make([]Message, 0, len(messages)+1)
+	if systemPrompt != "" {
+		allMessages = append(allMessages, Message{Role: "system", Content: systemPrompt})
+	}
+	allMessages = append(allMessages, messages...)
+
 	reqBody := ChatRequest{
-		Model: model,
-		Messages: []Message{
-			{Role: "system", Content: systemPrompt},
-			{Role: "user", Content: prompt},
-		},
-		Options: chatOpts,
-		Stream:  true,
+		Model:    model,
+		Messages: allMessages,
+		Options:  chatOpts,
+		Stream:   true,
 	}
 
 	jsonData, err := json.Marshal(reqBody)
@@ -242,6 +250,10 @@ type geminiRespChunk struct {
 }
 
 func (p *GeminiProvider) Ask(ctx context.Context, prompt string, systemPrompt string, streamHandler func(chunk string)) (string, error) {
+	return p.AskMessages(ctx, []Message{{Role: "user", Content: prompt}}, systemPrompt, streamHandler)
+}
+
+func (p *GeminiProvider) AskMessages(ctx context.Context, messages []Message, systemPrompt string, streamHandler func(chunk string)) (string, error) {
 	apiKey := p.getAPIKey()
 	if apiKey == "" {
 		return "", fmt.Errorf("Gemini API key missing. Set GEMINI_API_KEY environment variable or run 'vula ai config --key=gemini:YOUR_KEY'")
@@ -254,10 +266,20 @@ func (p *GeminiProvider) Ask(ctx context.Context, prompt string, systemPrompt st
 
 	url := fmt.Sprintf("https://generativelanguage.googleapis.com/v1beta/models/%s:streamGenerateContent?alt=sse&key=%s", model, apiKey)
 
+	contents := make([]geminiContent, 0, len(messages))
+	for _, msg := range messages {
+		role := "user"
+		if msg.Role == "assistant" || msg.Role == "model" {
+			role = "model"
+		}
+		contents = append(contents, geminiContent{
+			Role:  role,
+			Parts: []geminiPart{{Text: msg.Content}},
+		})
+	}
+
 	bodyObj := geminiReq{
-		Contents: []geminiContent{
-			{Parts: []geminiPart{{Text: prompt}}},
-		},
+		Contents: contents,
 	}
 	if systemPrompt != "" {
 		bodyObj.SystemInstruction = &geminiContent{
@@ -425,6 +447,10 @@ type openAIChunk struct {
 }
 
 func (p *OpenAIProvider) Ask(ctx context.Context, prompt string, systemPrompt string, streamHandler func(chunk string)) (string, error) {
+	return p.AskMessages(ctx, []Message{{Role: "user", Content: prompt}}, systemPrompt, streamHandler)
+}
+
+func (p *OpenAIProvider) AskMessages(ctx context.Context, messages []Message, systemPrompt string, streamHandler func(chunk string)) (string, error) {
 	apiKey := p.getAPIKey()
 	endpoint := p.getEndpoint()
 
@@ -437,13 +463,16 @@ func (p *OpenAIProvider) Ask(ctx context.Context, prompt string, systemPrompt st
 		}
 	}
 
+	allMessages := make([]Message, 0, len(messages)+1)
+	if systemPrompt != "" {
+		allMessages = append(allMessages, Message{Role: "system", Content: systemPrompt})
+	}
+	allMessages = append(allMessages, messages...)
+
 	bodyObj := openAIReq{
-		Model: model,
-		Messages: []Message{
-			{Role: "system", Content: systemPrompt},
-			{Role: "user", Content: prompt},
-		},
-		Stream: true,
+		Model:    model,
+		Messages: allMessages,
+		Stream:   true,
 	}
 
 	jsonData, err := json.Marshal(bodyObj)
@@ -534,6 +563,10 @@ func (h *HybridProvider) IsAvailable(ctx context.Context) bool {
 }
 
 func (h *HybridProvider) AskWithTaskType(ctx context.Context, prompt string, systemPrompt string, taskType string, streamHandler func(chunk string)) (string, error) {
+	return h.AskMessagesWithTaskType(ctx, []Message{{Role: "user", Content: prompt}}, systemPrompt, taskType, streamHandler)
+}
+
+func (h *HybridProvider) AskMessagesWithTaskType(ctx context.Context, messages []Message, systemPrompt string, taskType string, streamHandler func(chunk string)) (string, error) {
 	mode := h.cfg.AI.Mode
 	if mode == "" {
 		mode = "hybrid"
@@ -541,7 +574,7 @@ func (h *HybridProvider) AskWithTaskType(ctx context.Context, prompt string, sys
 
 	// 1. Force Local Mode
 	if mode == "local" {
-		return h.localProvider.Ask(ctx, prompt, systemPrompt, streamHandler)
+		return h.localProvider.AskMessages(ctx, messages, systemPrompt, streamHandler)
 	}
 
 	// 2. Force Cloud Mode
@@ -550,21 +583,26 @@ func (h *HybridProvider) AskWithTaskType(ctx context.Context, prompt string, sys
 			return "", fmt.Errorf("Cloud AI mode configured but no valid API key found. Set GEMINI_API_KEY or run 'vula ai config --key=gemini:YOUR_KEY'")
 		}
 		notifyCloudUse("☁️ Vula AI (Cloud)")
-		return h.cloudProvider.Ask(ctx, prompt, systemPrompt, streamHandler)
+		return h.cloudProvider.AskMessages(ctx, messages, systemPrompt, streamHandler)
 	}
 
 	// 3. Hybrid Mode: Complexity-based Offloading & Fallback
-	complexity := EvaluateComplexity(prompt, taskType, h.cfg.AI.HeavyTokenThreshold)
+	var combinedPrompt strings.Builder
+	for _, m := range messages {
+		combinedPrompt.WriteString(m.Content)
+		combinedPrompt.WriteByte(' ')
+	}
+	complexity := EvaluateComplexity(combinedPrompt.String(), taskType, h.cfg.AI.HeavyTokenThreshold)
 
 	// Offload heavy/complex tasks to Cloud AI if available
 	if complexity == ComplexityHeavy && h.cloudProvider != nil && h.cloudProvider.IsAvailable(ctx) {
 		notifyCloudUse("☁️ Vula AI (Cloud Offload - Heavy Task)")
-		return h.cloudProvider.Ask(ctx, prompt, systemPrompt, streamHandler)
+		return h.cloudProvider.AskMessages(ctx, messages, systemPrompt, streamHandler)
 	}
 
 	// Try Local AI for lightweight or standard tasks
 	if h.localProvider.IsAvailable(ctx) {
-		resp, err := h.localProvider.Ask(ctx, prompt, systemPrompt, streamHandler)
+		resp, err := h.localProvider.AskMessages(ctx, messages, systemPrompt, streamHandler)
 		if err == nil {
 			return resp, nil
 		}
@@ -574,7 +612,7 @@ func (h *HybridProvider) AskWithTaskType(ctx context.Context, prompt string, sys
 	// Fallback to Cloud AI if local Ollama is offline or fails
 	if h.cloudProvider != nil && h.cloudProvider.IsAvailable(ctx) {
 		notifyCloudUse("⚡ Vula AI (Cloud Fallback - Local Down)")
-		return h.cloudProvider.Ask(ctx, prompt, systemPrompt, streamHandler)
+		return h.cloudProvider.AskMessages(ctx, messages, systemPrompt, streamHandler)
 	}
 
 	return "", fmt.Errorf("neither local Ollama nor Cloud AI is available. Start Ollama locally ('ollama serve') or add a cloud API key ('vula ai config --key=gemini:YOUR_KEY')")

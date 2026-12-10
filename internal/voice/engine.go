@@ -1,8 +1,13 @@
 package voice
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
+	"mime/multipart"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -37,7 +42,8 @@ func (e *Engine) RecordAudio(ctx context.Context, outputFile string, maxDuration
 	}
 
 	if _, err := exec.LookPath("ffmpeg"); err == nil {
-		cmd = exec.CommandContext(ctx, "ffmpeg", "-y", "-f", "pulse", "-i", "@DEFAULT_SOURCE@", "-ar", "16000", "-ac", "1", "-t", fmt.Sprintf("%d", durationSec), outputFile)
+		// Use only left channel (c0) to avoid phase cancellation on laptops with inverted stereo internal mics
+		cmd = exec.CommandContext(ctx, "ffmpeg", "-y", "-f", "pulse", "-i", "@DEFAULT_SOURCE@", "-af", "pan=mono|c0=c0", "-ar", "16000", "-t", fmt.Sprintf("%d", durationSec), outputFile)
 	} else if _, err := exec.LookPath("pw-record"); err == nil {
 		recCtx, cancel := context.WithTimeout(ctx, time.Duration(durationSec)*time.Second)
 		defer cancel()
@@ -84,12 +90,29 @@ func (e *Engine) TestMicrophone(ctx context.Context) (float64, error) {
 	return 0, nil
 }
 
-// Transcribe converts recorded WAV audio file into text using Whisper
+// Transcribe converts recorded WAV audio file into text using Groq Whisper (if hybrid/cloud) or local Whisper
 func (e *Engine) Transcribe(ctx context.Context, audioFile string) (string, error) {
-	// Check for local whisper.cpp / whisper binary
+	// 1. Fast Cloud STT via Groq Whisper if configured in hybrid/cloud mode
+	if e.cfg != nil && e.cfg.AI.Mode != "local" {
+		if groqKey, ok := e.cfg.AI.APIKeys["groq"]; ok && strings.TrimSpace(groqKey) != "" {
+			if text, err := transcribeWithGroq(ctx, groqKey, audioFile); err == nil {
+				return cleanTranscription(text), nil
+			}
+		}
+	}
+
+	// 2. Local whisper.cpp with greedy decoding (-bs 1 -bo 1) for fast CPU inference
 	if whisperPath, err := exec.LookPath("whisper-cpp"); err == nil {
 		modelPath := filepath.Join(os.Getenv("HOME"), ".local/share/vula/models", "ggml-base.bin")
-		cmd := exec.CommandContext(ctx, whisperPath, "-m", modelPath, "-f", audioFile, "--no-timestamps", "-l", "auto")
+		cmd := exec.CommandContext(ctx, whisperPath,
+			"-m", modelPath,
+			"-f", audioFile,
+			"--no-timestamps",
+			"-bs", "1",
+			"-bo", "1",
+			"-t", "4",
+			"-l", "auto",
+		)
 		home := os.Getenv("HOME")
 		cmd.Env = append(os.Environ(),
 			fmt.Sprintf("LD_LIBRARY_PATH=%s/.local/lib:%s", home, os.Getenv("LD_LIBRARY_PATH")),
@@ -99,26 +122,97 @@ func (e *Engine) Transcribe(ctx context.Context, audioFile string) (string, erro
 		if err != nil {
 			return "", fmt.Errorf("whisper-cpp failed: %w", err)
 		}
-		resText := strings.TrimSpace(string(out))
-		lowerRes := strings.ToLower(resText)
-		if lowerRes == "[música]" || lowerRes == "[musica]" || lowerRes == "[blank_audio]" ||
-			lowerRes == "(silencio)" || lowerRes == "[silencio]" || lowerRes == "(music)" || lowerRes == "[gritos]" {
-			return "", nil
-		}
-		return resText, nil
+		return cleanTranscription(string(out)), nil
 	}
 
-	// Fallback to python whisper or whisper CLI
+	// 3. Fallback to python whisper CLI
 	if whisperPath, err := exec.LookPath("whisper"); err == nil {
 		cmd := exec.CommandContext(ctx, whisperPath, audioFile, "--model", e.cfg.Voice.STTModel, "--output_format", "txt")
 		out, err := cmd.Output()
 		if err != nil {
 			return "", fmt.Errorf("whisper CLI failed: %w", err)
 		}
-		return strings.TrimSpace(string(out)), nil
+		return cleanTranscription(string(out)), nil
 	}
 
 	return "", fmt.Errorf("whisper binary not found. Run 'vula install --module voice' to setup the voice stack")
+}
+
+func cleanTranscription(raw string) string {
+	resText := strings.TrimSpace(raw)
+	if strings.Trim(resText, ".,!?;:¡¿-_…\"' ") == "" {
+		return ""
+	}
+	lowerRes := strings.ToLower(resText)
+	switch lowerRes {
+	case "[música]", "[musica]", "[blank_audio]", "(silencio)", "[silencio]", "(music)", "[gritos]", "(silence)", "[silence]":
+		return ""
+	}
+	return resText
+}
+
+func detectPreferredLanguage() string {
+	lang := strings.ToLower(os.Getenv("LANG"))
+	if strings.HasPrefix(lang, "es") {
+		return "es"
+	}
+	if strings.HasPrefix(lang, "en") {
+		return "en"
+	}
+	return ""
+}
+
+func transcribeWithGroq(ctx context.Context, apiKey, audioFile string) (string, error) {
+	f, err := os.Open(audioFile)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	part, err := writer.CreateFormFile("file", filepath.Base(audioFile))
+	if err != nil {
+		return "", err
+	}
+	if _, err := io.Copy(part, f); err != nil {
+		return "", err
+	}
+	_ = writer.WriteField("model", "whisper-large-v3-turbo")
+	_ = writer.WriteField("response_format", "json")
+	_ = writer.WriteField("temperature", "0")
+	if lang := detectPreferredLanguage(); lang != "" {
+		_ = writer.WriteField("language", lang)
+	}
+	if err := writer.Close(); err != nil {
+		return "", err
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://api.groq.com/openai/v1/audio/transcriptions", &body)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+	req.Header.Set("Content-Type", writer.FormDataContentType())
+
+	client := &http.Client{Timeout: 15 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("groq whisper status %s", resp.Status)
+	}
+
+	var parsed struct {
+		Text string `json:"text"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
+		return "", err
+	}
+	return parsed.Text, nil
 }
 
 // Speak synthesizes text to speech using Piper neural TTS
@@ -156,15 +250,57 @@ func (e *Engine) Speak(ctx context.Context, text string) error {
 	return aplayCmd.Wait()
 }
 
-// TypeIntoActiveWindow types text into the currently focused window using ydotool or xdotool
+// CopyToClipboard copies text to the system clipboard (Wayland or X11)
+func CopyToClipboard(text string) error {
+	if strings.TrimSpace(text) == "" {
+		return nil
+	}
+	if _, err := exec.LookPath("wl-copy"); err == nil {
+		cmd := exec.Command("wl-copy", text)
+		return cmd.Run()
+	}
+	if _, err := exec.LookPath("xclip"); err == nil {
+		cmd := exec.Command("xclip", "-selection", "clipboard")
+		cmd.Stdin = strings.NewReader(text)
+		return cmd.Run()
+	}
+	if _, err := exec.LookPath("xsel"); err == nil {
+		cmd := exec.Command("xsel", "--clipboard", "--input")
+		cmd.Stdin = strings.NewReader(text)
+		return cmd.Run()
+	}
+	return fmt.Errorf("no clipboard utility (wl-copy, xclip, xsel) found")
+}
+
+// TypeIntoActiveWindow copies text to clipboard and types it into the active window when supported
 func TypeIntoActiveWindow(text string) error {
+	if strings.TrimSpace(text) == "" {
+		return nil
+	}
+
+	// Always copy to clipboard as a reliable fallback
+	clipErr := CopyToClipboard(text)
+
 	if _, err := exec.LookPath("ydotool"); err == nil {
 		cmd := exec.Command("ydotool", "type", text)
 		return cmd.Run()
 	}
+
+	isWayland := os.Getenv("WAYLAND_DISPLAY") != ""
+	if isWayland {
+		if _, err := exec.LookPath("wtype"); err == nil {
+			cmd := exec.Command("wtype", text)
+			return cmd.Run()
+		}
+		if clipErr == nil {
+			return nil
+		}
+		return fmt.Errorf("wayland session requires ydotool or wtype for direct typing (clipboard fallback failed: %w)", clipErr)
+	}
+
 	if _, err := exec.LookPath("xdotool"); err == nil {
 		cmd := exec.Command("xdotool", "type", "--delay", "10", text)
 		return cmd.Run()
 	}
-	return fmt.Errorf("neither ydotool nor xdotool is installed")
+	return clipErr
 }

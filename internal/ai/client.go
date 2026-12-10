@@ -57,6 +57,27 @@ func NewClient(cfg *config.Config) *Client {
 	}
 }
 
+// Chat sends a multi-turn conversation history using the Hybrid Provider system
+func (c *Client) Chat(ctx context.Context, messages []Message, streamHandler func(chunk string)) (string, error) {
+	return c.ChatWithSystemPrompt(ctx, messages, c.cfg.AI.SystemPrompt, "general", streamHandler)
+}
+
+// ChatWithSystemPrompt sends multi-turn messages with custom system prompt and task classification
+func (c *Client) ChatWithSystemPrompt(ctx context.Context, messages []Message, customSystemPrompt string, taskType string, streamHandler func(chunk string)) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 300*time.Second)
+	defer cancel()
+
+	systemContent := customSystemPrompt
+	if c.cfg.AI.ContextEnabled {
+		ctxInfo := CaptureActiveContext()
+		if ctxInfo != "" {
+			systemContent += fmt.Sprintf("\n[Current User Desktop Context:\n%s]", ctxInfo)
+		}
+	}
+
+	return c.hybridProvider.AskMessagesWithTaskType(ctx, messages, systemContent, taskType, streamHandler)
+}
+
 // Ask sends a prompt using the Hybrid Provider system with general task type
 func (c *Client) Ask(ctx context.Context, prompt string, streamHandler func(chunk string)) (string, error) {
 	return c.AskTask(ctx, prompt, "general", streamHandler)

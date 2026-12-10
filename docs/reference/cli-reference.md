@@ -16,7 +16,8 @@ vula do "<instrucción>"        # Ejecutar acción de OS en lenguaje natural med
 vula do --agent "<tarea>"      # Offload tarea a panel multiplexor de Herdr AI Fleet
 vula skill                     # Escribir e inspeccionar Agent Skill (~/.config/vula/SKILL.md)
 vula update                    # Actualizar Vula a la última versión (alias: upgrade)
-vula listen [segundos]         # Iniciar escucha activa conversacional por voz
+vula listen [segundos]         # Iniciar escucha activa por voz (un turno)
+vula listen --chat             # Iniciar conversación continua multi-turno por voz (-c)
 vula version                   # Mostrar versión de Vula
 ```
 
@@ -50,7 +51,8 @@ vula profile ui                 # Selector TUI interactivo de perfiles
 
 ```bash
 vula ai ask "<pregunta>"       # Preguntar a la IA con contexto del sistema
-vula ai cmd "<tarea>"          # Traducir tarea a comando shell
+vula ai ask -c "<pregunta>"    # Forzar Cloud AI (--cloud) solo para esta consulta
+vula ai cmd "<tarea>"          # Traducir tarea a comando shell (soporta --cloud / -c)
 vula ai models                 # Listar modelos locales de Ollama
 vula ai status                 # Diagnóstico de proveedores (Hybrid / Ollama / Gemini / Groq)
 vula ai config                 # Configurar modo, proveedor, modelos y API keys
@@ -64,7 +66,8 @@ vula ai explain                # Explicar código o texto activo en portapapeles
 ## 🎙️ Subsistema de Voz (`vula voice`)
 
 ```bash
-vula voice record              # Grabar voz y transcribir directo a ventana activa
+vula voice record              # Grabar voz (4s), copiar/inyectar texto y notificar
+vula voice chat [seg]          # Diálogo continuo multi-turno por voz (salir con 'salir'/'chao')
 vula voice speak "<texto>"     # Sintetizar voz localmente con Piper TTS
 vula voice test                # Probar volumen dB de entrada del micrófono
 vula voice daemon              # Ejecutar demonio de voz en segundo plano

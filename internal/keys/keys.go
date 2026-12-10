@@ -49,7 +49,7 @@ var DefaultKeybindings = []Keybinding{
 		Description: "Record voice & type directly into active window",
 		Category:    "Voice & AI",
 		Shortcut:    "<Super><Alt>v",
-		Command:     "~/.local/bin/vula voice dictate",
+		Command:     "~/.local/bin/vula voice record",
 	},
 	{
 		ID:          "voice_assistant",
